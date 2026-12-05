@@ -1,4 +1,4 @@
-import { allow, forbidden, instant, type Actor, type Instant } from '../rules.js';
+import { allow, forbidden, instant, missing, type Actor, type Instant } from '../rules.js';
 import * as catalog from '../providers/catalog.js';
 import * as calendar from '../appointments/calendar.js';
 import { outlook } from '../appointments/planning.js';
@@ -6,6 +6,7 @@ import * as funding from '../delivery/funding.js';
 import { paymentDetail } from '../delivery/payment-audit.js';
 import * as referrals from '../referrals/case.js';
 import * as views from '../referrals/views.js';
+import * as handover from '../referrals/handover.js';
 import type { Journal, State } from '../storage/journal.js';
 import * as input from './inputs.js';
 
@@ -60,6 +61,67 @@ export const queries: QueryRoute[] = [
         },
     },
     {
+        pattern: /^\/providers\/([^/]+)\/revocations$/,
+        run: ({ state, actor, ids }) => {
+            if (actor.role !== 'desk' && actor.role !== 'finance' && (actor.role !== 'provider' || actor.id !== ids[0])) {
+                forbidden();
+            }
+            catalog.byProvider(state.providers, ids[0]);
+            return Object.values(state.revocations)
+                .filter(item => item.providerId === ids[0])
+                .sort((a, b) => a.effectiveAt.localeCompare(b.effectiveAt) || a.id.localeCompare(b.id));
+        },
+    },
+    {
+        pattern: /^\/providers\/([^/]+)\/revocation$/,
+        run: ({ state, actor, ids }) => {
+            if (actor.role !== 'desk' && actor.role !== 'finance' && (actor.role !== 'provider' || actor.id !== ids[0])) {
+                forbidden();
+            }
+            catalog.byProvider(state.providers, ids[0]);
+            return Object.values(state.revocations)
+                .filter(item => item.providerId === ids[0])
+                .sort((a, b) => a.effectiveAt.localeCompare(b.effectiveAt) || a.id.localeCompare(b.id));
+        },
+    },
+    {
+        pattern: /^\/operations\/revocations$/,
+        run: ({ state, actor }) => {
+            allow(actor, 'desk', 'finance');
+            return Object.values(state.revocations)
+                .sort((a, b) => a.effectiveAt.localeCompare(b.effectiveAt) || a.id.localeCompare(b.id));
+        },
+    },
+    {
+        pattern: /^\/operations\/handovers$/,
+        run: ({ state, actor, params }) => {
+            allow(actor, 'desk', 'finance');
+            const district = districtFilter(params);
+            const status = input.optional(parameter(params, 'status'), item => input.choice(item, '交接状态',
+                ['proposed', 'confirmed', 'declined', 'cancelled']));
+            return Object.values(state.handovers)
+                .filter(item => (!status || item.status === status))
+                .filter(item => {
+                    if (!district) {
+                        return true;
+                    }
+                    const record = state.cases[item.referralId];
+                    return record?.district === district;
+                })
+                .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
+                .map(item => handover.handoverDetail(state, item));
+        },
+    },
+    {
+        pattern: /^\/operations\/handover$/,
+        run: ({ state, actor, params }) => {
+            allow(actor, 'desk', 'finance');
+            return Object.values(state.handovers)
+                .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id))
+                .map(item => handover.handoverDetail(state, item));
+        },
+    },
+    {
         pattern: /^\/providers\/([^/]+)\/leads$/,
         run: ({ state, actor, ids, now }) => {
             if (actor.role !== 'desk' && (actor.role !== 'provider' || actor.id !== ids[0])) {
@@ -70,7 +132,8 @@ export const queries: QueryRoute[] = [
                 .filter(record => record.status === 'looking' && record.openUntil > now)
                 .flatMap(record => {
                     const options = referrals.candidates(record, state.providers, state.calendar, now)
-                        .filter(candidate => candidate.providerId === ids[0]);
+                        .filter(candidate => candidate.providerId === ids[0]
+                            && !handover.revocationForProvider(state, candidate.providerId, now));
                     return options.length ? [{ id: record.id, capability: record.capability, district: record.district,
                         maximumQuote: record.maximumQuote, openUntil: record.openUntil, options }] : [];
                 })
@@ -95,16 +158,82 @@ export const queries: QueryRoute[] = [
             return Object.values(state.cases)
                 .filter(record => (!district || record.district === district) && (!status || record.status === status)
                     && (actor.role !== 'enterprise' || actor.id === record.enterpriseId)
-                    && (actor.role !== 'provider' || record.offers.some(offer => offer.providerId === actor.id)))
+                    && (actor.role !== 'provider'
+                        || record.offers.some(offer => offer.providerId === actor.id)
+                        || handover.handoversForRecord(state, record.id).some(item =>
+                            item.fromProviderId === actor.id || item.toProviderId === actor.id)))
                 .sort((a, b) => b.openedAt.localeCompare(a.openedAt) || a.id.localeCompare(b.id))
                 .map(record => {
                     if (actor.role === 'provider') {
                         return { id: record.id, district: record.district, capability: record.capability,
+                            activeHandoverId: handover.activeHandoverForRecord(state, record)?.id ?? record.activeHandoverId,
                             offers: referrals.caseStatus(record, now).offers.filter(offer => offer.providerId === actor.id) };
                     }
                     return { id: record.id, district: record.district, capability: record.capability,
-                        status: record.status, openUntil: record.openUntil, enterpriseId: record.enterpriseId };
+                        status: record.status, openUntil: record.openUntil, enterpriseId: record.enterpriseId,
+                        activeHandoverId: handover.activeHandoverForRecord(state, record)?.id ?? record.activeHandoverId };
                 });
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handovers$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor, state);
+            return handover.handoversForRecord(state, record.id).map(item => handover.handoverDetail(state, item));
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handover$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor, state);
+            const active = handover.activeHandoverForRecord(state, record);
+            return active ? handover.handoverDetail(state, active) : null;
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handovers\/([^/]+)$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor, state);
+            const item = handover.handoverById(state, ids[1]);
+            if (item.referralId !== record.id) {
+                missing('handover_missing', '没有查到该交接单');
+            }
+            return handover.handoverDetail(state, item);
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handover\/([^/]+)$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor, state);
+            const item = handover.handoverById(state, ids[1]);
+            if (item.referralId !== record.id) {
+                missing('handover_missing', '没有查到该交接单');
+            }
+            return handover.handoverDetail(state, item);
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/transfers$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor, state);
+            return handover.handoversForRecord(state, record.id).map(item => handover.handoverDetail(state, item));
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/transfers\/([^/]+)$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor, state);
+            const item = handover.handoverById(state, ids[1]);
+            if (item.referralId !== record.id) {
+                missing('handover_missing', '没有查到该交接单');
+            }
+            return handover.handoverDetail(state, item);
         },
     },
     {
@@ -112,8 +241,9 @@ export const queries: QueryRoute[] = [
         run: ({ state, actor, ids, now }) => {
             allow(actor, 'desk', 'enterprise');
             const record = referrals.byCase(state.cases, ids[0]);
-            views.readable(record, actor);
-            return referrals.candidates(record, state.providers, state.calendar, now);
+            views.readable(record, actor, state);
+            return referrals.candidates(record, state.providers, state.calendar, now)
+                .filter(candidate => !handover.revocationForProvider(state, candidate.providerId, now));
         },
     },
     {

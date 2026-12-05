@@ -34,6 +34,7 @@ export interface Case extends RequestInput {
     status: 'looking' | 'booked' | 'in_service' | 'ended' | 'cancelled' | 'settled';
     offers: Offer[];
     acceptedOffer?: string;
+    activeHandoverId?: string;
     finalizedAt?: Instant;
     finalReason?: string;
 }

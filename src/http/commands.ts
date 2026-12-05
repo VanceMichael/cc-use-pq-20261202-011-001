@@ -1,4 +1,4 @@
-import { allow, conflict, owner, type Actor, type Instant } from '../rules.js';
+import { allow, conflict, missing, owner, type Actor, type Instant } from '../rules.js';
 import * as catalog from '../providers/catalog.js';
 import * as calendar from '../appointments/calendar.js';
 import { resize } from '../appointments/planning.js';
@@ -6,6 +6,7 @@ import * as funding from '../delivery/funding.js';
 import * as work from '../delivery/work.js';
 import * as referrals from '../referrals/case.js';
 import * as transfers from '../referrals/transfers.js';
+import * as handover from '../referrals/handover.js';
 import type { State } from '../storage/journal.js';
 import * as input from './inputs.js';
 
@@ -39,6 +40,13 @@ function ownDelivery(context: Context, role: 'provider' | 'enterprise') {
     return record;
 }
 
+/** 交付类办理的机构权限：原机构或已确认交接的接手机构。 */
+function deliveryAuthority(context: Context) {
+    const record = referral(context);
+    const authority = handover.providerAuthority(context.state, record, context.actor);
+    return { record, ...authority };
+}
+
 function stageInput(context: Context) {
     const stage = input.choice(context.ids[1], '阶段', work.stageNames);
     if (referral(context).status !== 'in_service') {
@@ -49,6 +57,72 @@ function stageInput(context: Context) {
         evidence: input.identifier(context.body.evidence, '交付凭证'),
         note: input.text(context.body.note, '交付说明', 500),
     };
+}
+
+function createHandoverRoute(context: Context) {
+    const { state, actor, body, now } = context;
+    allow(actor, 'desk', 'provider');
+    const record = referral(context);
+    const parsed = input.handoverInput(body);
+    if (actor.role === 'provider' && actor.id !== parsed.toProviderId) {
+        conflict('handover_actor_mismatch', '只有拟接手机构可以提交本机构的交接报价');
+    }
+    const handoverRecord = handover.createHandover(state, record, {
+        id: parsed.id,
+        toProviderId: parsed.toProviderId,
+        revocationId: parsed.revocationId,
+        reason: parsed.reason,
+        slotId: parsed.slotId,
+        scope: parsed.scope,
+        minutesHeld: parsed.minutesHeld,
+    }, now, actor);
+    const detail = handover.handoverDetail(state, handoverRecord);
+    return { ...detail, handover: detail };
+}
+
+function handoverDecisionRoute(context: Context, decision: 'confirm' | 'decline' | 'cancel') {
+    const { state, actor, body, now, ids } = context;
+    const record = referral(context);
+    const handoverRecord = handover.handoverById(state, ids[1]);
+    if (handoverRecord.referralId !== record.id) {
+        missing('handover_missing', '没有查到该交接单');
+    }
+    if (decision === 'cancel') {
+        allow(actor, 'desk');
+        const reason = input.text(body.reason, '撤销交接理由', 500);
+        const detail = handover.handoverDetail(state, handover.cancelHandover(state, handoverRecord, now, reason, actor));
+        return { ...detail, handover: detail };
+    }
+    if (actor.role === 'enterprise') {
+        owner(actor, 'enterprise', record.enterpriseId);
+    } else {
+        allow(actor, 'desk');
+    }
+    if (decision === 'confirm') {
+        const detail = handover.handoverDetail(state, handover.confirmHandover(state, handoverRecord, now, actor));
+        return { ...detail, handover: detail };
+    }
+    const reason = input.text(body.reason, '拒绝接手理由', 500);
+    const detail = handover.handoverDetail(state, handover.declineHandover(state, handoverRecord, now, reason, actor));
+    return { ...detail, handover: detail };
+}
+
+function registerRevocationRoute(context: Context) {
+    const { state, actor, body, now } = context;
+    allow(actor, 'desk');
+    const parsed = input.revocationInput(body);
+    const current = provider(context);
+    if (parsed.revision !== undefined && current.revision !== parsed.revision) {
+        conflict('stale_directory_revision', '机构资料已更新，请重新确认当前版本');
+    }
+    const revocation = handover.registerRevocation(
+        state, current.id,
+        { id: parsed.id, effectiveAt: parsed.effectiveAt, reason: parsed.reason, accreditationId: parsed.accreditationId },
+        now, actor,
+    );
+    const sweep = handover.processRevocations(state, now);
+    // 同时提供扁平撤销字段与嵌套对象，便于办事端按任意一种回读结构处理。
+    return { ...revocation, revocation, provider: current, sweep };
 }
 
 export const mutations: MutationRoute[] = [
@@ -92,12 +166,30 @@ export const mutations: MutationRoute[] = [
         },
     },
     {
+        pattern: /^\/providers\/([^/]+)\/revocations$/,
+        operation: 'register_revocation',
+        run: context => registerRevocationRoute(context),
+    },
+    {
+        pattern: /^\/providers\/([^/]+)\/revoke$/,
+        operation: 'register_revocation',
+        run: context => registerRevocationRoute(context),
+    },
+    {
+        pattern: /^\/providers\/([^/]+)\/revocation$/,
+        operation: 'register_revocation',
+        run: context => registerRevocationRoute(context),
+    },
+    {
         pattern: /^\/slots$/,
         operation: 'publish_slot',
         run: ({ state, actor, body, now }) => {
             const request = input.slotInput(body);
             owner(actor, 'provider', request.providerId);
             const record = catalog.byProvider(state.providers, request.providerId);
+            if (handover.revocationForProvider(state, request.providerId, now)) {
+                conflict('revocation_effective', '该机构资质撤销已生效，不能再公布新的服务时段');
+            }
             if (record.status !== 'active' || request.capabilities.some(cap => !record.accreditations.some(item =>
                 item.capability === cap && item.startsAt <= request.start && request.end <= item.endsAt))) {
                 conflict('provider_slot_scope', '开放时段内需要具有相应服务事项的有效资质');
@@ -180,10 +272,81 @@ export const mutations: MutationRoute[] = [
         },
     },
     {
+        pattern: /^\/referrals\/([^/]+)\/handovers$/,
+        operation: 'create_handover',
+        run: context => createHandoverRoute(context),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handover$/,
+        operation: 'create_handover',
+        run: context => createHandoverRoute(context),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handovers\/([^/]+)\/confirm$/,
+        operation: 'confirm_handover',
+        run: context => handoverDecisionRoute(context, 'confirm'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handover\/([^/]+)\/confirm$/,
+        operation: 'confirm_handover',
+        run: context => handoverDecisionRoute(context, 'confirm'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handovers\/([^/]+)\/decline$/,
+        operation: 'decline_handover',
+        run: context => handoverDecisionRoute(context, 'decline'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handover\/([^/]+)\/decline$/,
+        operation: 'decline_handover',
+        run: context => handoverDecisionRoute(context, 'decline'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handovers\/([^/]+)\/cancel$/,
+        operation: 'cancel_handover',
+        run: context => handoverDecisionRoute(context, 'cancel'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handover\/([^/]+)\/cancel$/,
+        operation: 'cancel_handover',
+        run: context => handoverDecisionRoute(context, 'cancel'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/transfers$/,
+        operation: 'create_handover',
+        run: context => createHandoverRoute(context),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/transfers\/([^/]+)\/confirm$/,
+        operation: 'confirm_handover',
+        run: context => handoverDecisionRoute(context, 'confirm'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/transfers\/([^/]+)\/accept$/,
+        operation: 'confirm_handover',
+        run: context => handoverDecisionRoute(context, 'confirm'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/transfers\/([^/]+)\/decline$/,
+        operation: 'decline_handover',
+        run: context => handoverDecisionRoute(context, 'decline'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handovers\/([^/]+)\/accept$/,
+        operation: 'confirm_handover',
+        run: context => handoverDecisionRoute(context, 'confirm'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/handover\/([^/]+)\/accept$/,
+        operation: 'confirm_handover',
+        run: context => handoverDecisionRoute(context, 'confirm'),
+    },
+    {
         pattern: /^\/referrals\/([^/]+)\/attend$/,
         operation: 'register_attendance',
         run: context => {
-            const record = ownDelivery(context, 'provider');
+            deliveryAuthority(context);
+            const record = referral(context);
             return transfers.attend(context.state, record, context.now);
         },
     },
@@ -202,9 +365,13 @@ export const mutations: MutationRoute[] = [
         pattern: /^\/referrals\/([^/]+)\/stages\/([^/]+)\/report$/,
         operation: 'report_stage',
         run: context => {
-            const record = ownDelivery(context, 'provider');
+            const record = referral(context);
             const { stage, evidence, note } = stageInput(context);
-            return work.reportStage(work.workById(context.state.work, record.id), stage, evidence, note, context.now);
+            const authority = handover.authorizeStageReport(context.state, record, context.actor, stage, context.now);
+            return work.reportStage(work.workById(context.state.work, record.id), stage, evidence, note, context.now, {
+                providerId: authority.providerId,
+                ...(authority.handover ? { handoverId: authority.handover.id } : {}),
+            });
         },
     },
     {
@@ -221,11 +388,24 @@ export const mutations: MutationRoute[] = [
         pattern: /^\/referrals\/([^/]+)\/invoices$/,
         operation: 'file_invoice',
         run: context => {
-            const record = ownDelivery(context, 'provider');
+            const record = referral(context);
+            const authority = handover.providerAuthority(context.state, record, context.actor);
             const { body, state, now } = context;
+            const handoverRecord = authority.handover ?? handover.activeHandoverForRecord(state, record);
+            const originalProviderId = referrals.signedOffer(record).providerId;
+            const stagePrices = handoverRecord && authority.providerId === handoverRecord.toProviderId
+                ? Object.fromEntries(handoverRecord.scope.map(line => [line.stage, line.amount])) as Partial<Record<work.StageName, number>>
+                : undefined;
+            const allowPartial = Boolean(handoverRecord);
             return work.fileInvoice(work.workById(state.work, record.id), input.identifier(body.id, '请款编号'),
                 input.money(body.amount, '申请金额'),
-                input.list(body.evidence, '已验收事项凭证', 1, 3, item => input.identifier(item, '凭证编号')), now);
+                input.list(body.evidence, '已验收事项凭证', 1, 3, item => input.identifier(item, '凭证编号')), now, {
+                    providerId: authority.providerId,
+                    fallbackProviderId: originalProviderId,
+                    handoverId: handoverRecord && authority.providerId !== originalProviderId ? handoverRecord.id : undefined,
+                    stagePrices,
+                    ...(allowPartial ? { allowPartial: true } : {}),
+                });
         },
     },
     {
@@ -246,6 +426,22 @@ export const mutations: MutationRoute[] = [
         run: ({ state, actor, now }) => {
             allow(actor, 'desk');
             return transfers.expire(state, now);
+        },
+    },
+    {
+        pattern: /^\/operations\/revocations\/process$/,
+        operation: 'process_revocations',
+        run: ({ state, actor, now }) => {
+            allow(actor, 'desk');
+            return handover.processRevocations(state, now);
+        },
+    },
+    {
+        pattern: /^\/operations\/revocation\/process$/,
+        operation: 'process_revocations',
+        run: ({ state, actor, now }) => {
+            allow(actor, 'desk');
+            return handover.processRevocations(state, now);
         },
     },
 ];

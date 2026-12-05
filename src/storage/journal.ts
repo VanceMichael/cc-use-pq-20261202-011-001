@@ -8,6 +8,7 @@ import { conflict, timestampOrder, type Actor, type Instant } from '../rules.js'
 import type { Provider } from '../providers/catalog.js';
 import type { Calendar } from '../appointments/calendar.js';
 import type { Case } from '../referrals/case.js';
+import type { Revocation, Handover } from '../referrals/handover.js';
 import type { Ledger } from '../delivery/funding.js';
 import type { Work } from '../delivery/work.js';
 
@@ -26,6 +27,8 @@ export interface State {
     ledger: Ledger;
     work: Record<string, Work>;
     receipts: Record<string, string>;
+    revocations: Record<string, Revocation>;
+    handovers: Record<string, Handover>;
 }
 
 interface Envelope {
@@ -74,6 +77,23 @@ function emptyState(): State {
         ledger: { programs: {}, encumbrances: {}, entries: [] },
         work: {},
         receipts: {},
+        revocations: {},
+        handovers: {},
+    };
+}
+
+/** 兼容早期快照：补齐分段交接新增的集合字段。 */
+function normalizeState(value: State | undefined): State {
+    if (!value) {
+        return emptyState();
+    }
+    return {
+        ...emptyState(),
+        ...value,
+        calendar: value.calendar ?? { slots: {}, holds: {} },
+        ledger: value.ledger ?? { programs: {}, encumbrances: {}, entries: [] },
+        revocations: value.revocations ?? {},
+        handovers: value.handovers ?? {},
     };
 }
 
@@ -130,7 +150,7 @@ export class Journal {
     read<T>(query: (state: State, revision: number) => T): T {
         const history = this.history();
         const head = history.at(-1)?.data;
-        return query(head?.state ?? emptyState(), head?.revision ?? 0);
+        return query(normalizeState(head?.state), head?.revision ?? 0);
     }
 
     audit(after: number, limit: number, target?: string) {
@@ -161,7 +181,7 @@ export class Journal {
                 timestampOrder(head.data.command.at, command.at);
             }
             const revision = history.length + 1;
-            const state = head?.data.state ?? emptyState();
+            const state = normalizeState(head?.data.state);
             const result = mutate(state);
             const introduced = this.append({
                 version: 1,

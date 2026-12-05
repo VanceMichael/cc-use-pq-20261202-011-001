@@ -12,10 +12,16 @@ export function paymentDetail(state: State, receipt: string) {
     const delivery = workById(state.work, caseId);
     const settlement = reservedById(state.ledger, caseId);
     const offer = signedOffer(record);
-    const slot = slotById(state.calendar, offer.slotId);
+    const oldSlot = slotById(state.calendar, offer.slotId);
     const invoice = delivery.invoices.find(item => invoiceKey(delivery, item.id) === link
         && item.status === 'approved' && item.receipt === receipt);
-    if (!invoice || settlement.paid !== invoice.amount || record.status !== 'settled') {
+    if (!invoice) {
+        throw new Error('回单索引与实际核销凭证不符');
+    }
+    // 每张回单对应一笔 spend 流水；分段交接下同一原额度可能有多笔归属不同机构的核销。
+    const spendEntry = state.ledger.entries.find(entry => entry.link === caseId
+        && entry.kind === 'spend' && entry.reason === receipt);
+    if (!spendEntry || spendEntry.amount !== invoice.amount) {
         throw new Error('回单索引与实际核销凭证不符');
     }
     const billedEvidence = new Set(invoice.evidence);
@@ -30,25 +36,38 @@ export function paymentDetail(state: State, receipt: string) {
             evidence: latest.evidence,
             providedAt: latest.recordedAt,
             acceptedAt: latest.decidedAt,
+            providerId: latest.providerId ?? offer.providerId,
         }];
     });
     if (milestones.length !== billedEvidence.size) {
         throw new Error('已核销事项与企业验收凭证不符');
     }
+    const handover = invoice.handoverId ? state.handovers[invoice.handoverId] : undefined;
+    const executingProvider = invoice.providerId ?? offer.providerId;
+    const serviceSlot = handover?.slotId ? slotById(state.calendar, handover.slotId) : oldSlot;
+    const accreditation = handover?.eligibility ?? offer.eligibility;
+    const releasedTotal = state.ledger.entries
+        .filter(entry => entry.link === caseId && entry.kind === 'release')
+        .reduce((sum, entry) => sum + entry.amount, 0);
     return {
         receipt,
         programme: settlement.programId,
         referralId: caseId,
         invoiceId,
         enterprise: record.enterpriseId,
-        executingProvider: offer.providerId,
+        executingProvider,
+        originalProvider: offer.providerId,
+        handoverId: invoice.handoverId ?? handover?.id,
+        segmented: Boolean(handover || invoice.providerId && invoice.providerId !== offer.providerId),
         scope: record.capability,
-        accreditation: offer.eligibility,
-        serviceDate: { start: slot.start, end: slot.end },
+        accreditation,
+        serviceDate: { start: serviceSlot.start, end: serviceSlot.end },
         acceptedQuote: offer.quote,
-        paid: settlement.paid,
-        remainingReleased: settlement.quote - settlement.paid,
-        paidAt: settlement.closedAt,
+        paid: invoice.amount,
+        commitmentPaid: settlement.paid,
+        commitmentCommitted: settlement.committed,
+        remainingReleased: releasedTotal,
+        paidAt: invoice.decidedAt ?? settlement.closedAt,
         milestones,
     };
 }

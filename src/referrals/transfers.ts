@@ -4,6 +4,7 @@ import * as catalog from '../providers/catalog.js';
 import * as funding from '../delivery/funding.js';
 import * as work from '../delivery/work.js';
 import * as referrals from './case.js';
+import * as handover from './handover.js';
 import type { State } from '../storage/journal.js';
 
 export interface OfferInput {
@@ -38,6 +39,9 @@ export function issue(
     now: Instant,
 ): referrals.Offer {
     referrals.requireLooking(record, now);
+    if (handover.revocationForProvider(state, provider.id, now)) {
+        conflict('revocation_effective', '该机构的资质撤销已生效，不能再承接新的邀约');
+    }
     const result = referrals.eligibilityFor(record, provider, state.calendar, input.slotId);
     if (!result) {
         conflict('candidate_ineligible', '该机构的资质或服务时段无法覆盖请求');
@@ -118,6 +122,7 @@ export function shutSlot(state: State, id: string, now: Instant, reason: string)
 export function expire(state: State, now: Instant) {
     const offers: string[] = [];
     const referralsClosed: string[] = [];
+    const revocationSweep = handover.processRevocations(state, now);
     for (const record of Object.values(state.cases)) {
         if (record.status !== 'looking') {
             continue;
@@ -131,15 +136,41 @@ export function expire(state: State, now: Instant) {
             referralsClosed.push(record.id);
         }
     }
-    return { offers: offers.sort(), referralsClosed: referralsClosed.sort() };
+    return {
+        offers: offers.sort(),
+        referralsClosed: referralsClosed.sort(),
+        revocationsApplied: revocationSweep.applied,
+        revocationOffersReleased: revocationSweep.releasedOffers,
+        handoverRequired: revocationSweep.affectedReferrals,
+    };
 }
 
 export function attend(state: State, record: referrals.Case, now: Instant) {
     referrals.canAttend(record);
+    const handoverRecord = handover.activeHandoverForRecord(state, record);
+    if (handoverRecord && handoverRecord.kind === 'reschedule' && handoverRecord.holdId) {
+        // 未到场改期交接：由接手机构在新时段登记出席，旧占位已在确认交接时释放。
+        const hold = calendar.holdById(state.calendar, handoverRecord.holdId);
+        const slot = calendar.slotById(state.calendar, hold.slotId);
+        if (now < slot.start) {
+            conflict('cannot_attend', '只可在已确认的服务时段开始后登记履约');
+        }
+        if (now >= slot.end) {
+            conflict('slot_ended', '登记出席须在约定时段内完成');
+        }
+        calendar.fulfill(state.calendar, handoverRecord.holdId, now);
+        referrals.startCase(record);
+        return record;
+    }
     const offer = referrals.signedOffer(record);
     const slot = calendar.slotById(state.calendar, offer.slotId);
     if (now >= slot.end) {
         conflict('slot_ended', '登记出席须在约定时段内完成');
+    }
+    const revocation = handover.revocationForProvider(state, offer.providerId, now);
+    if (revocation && handover.needsHandover(handover.boundaryOf(slot, revocation.effectiveAt))
+        && !handover.activeHandoverForRecord(state, record)) {
+        conflict('handover_required', '该预约时段跨过资质撤销生效时点或在其后开始，须先完成分段交接');
     }
     calendar.fulfill(state.calendar, holdKey(record, offer), now);
     referrals.startCase(record);
@@ -153,15 +184,23 @@ export function terminate(state: State, record: referrals.Case, reason: string, 
                 release(state, record, offer, now, reason);
             }
             break;
-        case 'booked':
-            calendar.release(state.calendar, holdKey(record, referrals.signedOffer(record)), now, reason);
+        case 'booked': {
+            const activeHandover = handover.activeHandoverForRecord(state, record);
+            const activeHoldId = activeHandover?.kind === 'reschedule' && activeHandover.holdId
+                ? activeHandover.holdId
+                : holdKey(record, referrals.signedOffer(record));
+            calendar.release(state.calendar, activeHoldId, now, reason);
             work.closeWork(work.workById(state.work, record.id), now, reason);
             funding.discard(state.ledger, record.id, now, reason);
             break;
+        }
         case 'in_service': {
             const delivery = work.closeWork(work.workById(state.work, record.id), now, reason);
             if (!work.invoiceable(delivery).maximum) {
                 funding.discard(state.ledger, record.id, now, reason);
+            } else if (delivery.invoices.some(invoice => invoice.status === 'approved')) {
+                // 交接分段核销后提前结束：原机构已结算部分保留归属，释放接手后不会再履约的余额。
+                funding.releaseUnspent(state.ledger, record.id, now, reason);
             }
             break;
         }
@@ -188,9 +227,21 @@ export function finishInvoice(
     }
     const invoice = work.decideInvoice(delivery, id, decision, note, receipt, now);
     if (invoice.status === 'approved' && invoice.receipt) {
-        funding.settle(state.ledger, record.id, invoice.amount, now, invoice.receipt);
-        referrals.settleCase(record, now);
         state.receipts[invoice.receipt] = work.invoiceKey(delivery, invoice.id);
+        const billedEvidence = new Set(
+            delivery.invoices.filter(item => item.status === 'approved').flatMap(item => item.evidence),
+        );
+        const acceptedEvidence = work.invoiceable(delivery).evidence;
+        const coverageComplete = acceptedEvidence.every(evidence => billedEvidence.has(evidence));
+        if (coverageComplete) {
+            // 最后一笔：核销本笔并释放原额度剩余，整个转介单结清。
+            funding.settleFinal(state.ledger, record.id, invoice.amount, now, invoice.receipt, invoice.providerId);
+            work.settleWork(delivery, now);
+            referrals.settleCase(record, now);
+        } else {
+            // 交接分段核销：本机构只结算自己已验收的部分，原额度继续保障剩余履约。
+            funding.spendPortion(state.ledger, record.id, invoice.amount, now, invoice.receipt, invoice.providerId);
+        }
     }
     return invoice;
 }

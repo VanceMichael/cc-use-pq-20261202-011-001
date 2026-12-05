@@ -139,6 +139,41 @@ export function programInput(data: Record<string, unknown>) {
     };
 }
 
+export function revocationInput(data: Record<string, unknown>) {
+    return {
+        id: optional(data.id, item => identifier(item, '撤销决定编号')),
+        effectiveAt: instant(data.effectiveAt, '撤销生效时间'),
+        reason: text(data.reason, '撤销理由', 500),
+        accreditationId: optional(data.accreditationId, item => identifier(item, '被撤销资质证号')),
+        revision: optional(data.revision, item => int(item, '当前机构版本', 1, Number.MAX_SAFE_INTEGER)),
+    };
+}
+
+export function handoverScopeLine(entry: unknown) {
+    const line = object(entry);
+    return {
+        stage: choice(line.stage, '交接阶段', stageNames),
+        amount: money(line.amount, '阶段接手报价'),
+        withinHours: int(line.withinHours, '交接后交付时限（小时）', 1, 720),
+    };
+}
+
+export function handoverInput(data: Record<string, unknown>) {
+    return {
+        id: identifier(data.id, '交接单编号'),
+        toProviderId: identifier(data.toProviderId, '接手机构'),
+        revocationId: optional(data.revocationId, item => identifier(item, '撤销决定编号')),
+        reason: optional(data.reason, item => text(item, '交接说明', 500)),
+        slotId: optional(data.slotId, item => identifier(item, '接手新时段')),
+        minutesHeld: optional(data.minutesHeld, item => int(item, '新时段保留分钟数', 1, 1440)),
+        scope: optional(data.scope, value => list(value, '接手报价范围', 1, 3, handoverScopeLine)),
+    };
+}
+
+export function reasonBody(data: Record<string, unknown>, label = '理由') {
+    return text(data.reason, label, 500);
+}
+
 export function queryNumber(params: URLSearchParams, name: string, fallback: number, min: number, max: number) {
     const raw = params.get(name);
     if (raw === null) {

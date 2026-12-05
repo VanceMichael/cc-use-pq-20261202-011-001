@@ -34,6 +34,7 @@ export interface Entry {
     kind: EntryKind;
     at: Instant;
     reason: string;
+    providerId?: string;
 }
 
 export interface Ledger {
@@ -107,7 +108,7 @@ export function archiveProgram(ledger: Ledger, id: string, now: Instant): Progra
     return program;
 }
 
-function post(ledger: Ledger, record: Encumbrance, kind: EntryKind, amount: number, now: Instant, reason: string) {
+function post(ledger: Ledger, record: Encumbrance, kind: EntryKind, amount: number, now: Instant, reason: string, providerId?: string) {
     if (!amount) {
         return;
     }
@@ -120,6 +121,7 @@ function post(ledger: Ledger, record: Encumbrance, kind: EntryKind, amount: numb
         kind,
         at: now,
         reason,
+        ...(providerId ? { providerId } : {}),
     });
 }
 
@@ -197,6 +199,82 @@ export function settle(ledger: Ledger, id: string, amount: number, now: Instant,
     record.committed = 0;
     record.closedAt = now;
     record.outcome = 'settled';
+    return record;
+}
+
+/**
+ * 分段交接下的部分核销：原额度仍是同一个承诺，某个机构就其已验收事项请款时
+ * 只核销对应金额，承诺继续保留给接手后的剩余履约。
+ */
+export function spendPortion(
+    ledger: Ledger,
+    id: string,
+    amount: number,
+    now: Instant,
+    receipt: string,
+    providerId?: string,
+): Encumbrance {
+    const record = reservedById(ledger, id);
+    if (record.outcome !== 'reserved') {
+        conflict('fund_already_closed', '资金承诺已经结清或释放');
+    }
+    if (amount <= 0 || amount > record.committed) {
+        conflict('fund_not_settleable', '本次请款超出该办理当前剩余承诺额度');
+    }
+    post(ledger, record, 'spend', amount, now, receipt, providerId);
+    record.paid += amount;
+    record.committed -= amount;
+    return record;
+}
+
+/**
+ * 最后一笔请款落账时结清整个原额度：核销本笔并释放剩余未用额度。
+ * 此前可能已有原机构的部分核销，因此 paid 累加、committed 已逐笔递减。
+ */
+export function settleFinal(
+    ledger: Ledger,
+    id: string,
+    amount: number,
+    now: Instant,
+    receipt: string,
+    providerId?: string,
+): Encumbrance {
+    const record = reservedById(ledger, id);
+    if (record.outcome !== 'reserved') {
+        conflict('fund_already_closed', '资金承诺已经结清或释放');
+    }
+    if (amount <= 0 || amount > record.committed) {
+        conflict('fund_not_settleable', '最后一笔请款超出当前剩余承诺额度');
+    }
+    post(ledger, record, 'spend', amount, now, receipt, providerId);
+    post(ledger, record, 'release', record.committed - amount, now, '交接全部事项结算后释放未使用额度', providerId);
+    record.paid += amount;
+    record.committed = 0;
+    record.closedAt = now;
+    record.outcome = 'settled';
+    return record;
+}
+
+/** 某机构在同一原额度下已经核销的金额，用于交接费用余额展示与防重复请款。 */
+export function paidByProvider(ledger: Ledger, id: string, providerId: string): number {
+    return ledger.entries
+        .filter(entry => entry.link === id && entry.kind === 'spend' && entry.providerId === providerId)
+        .reduce((sum, entry) => sum + entry.amount, 0);
+}
+
+/**
+ * 分段交接提前结束时，已有机构按已验收事项完成部分核销，
+ * 释放承诺中剩余的未用额度；已核销部分保持原归属不变。
+ */
+export function releaseUnspent(ledger: Ledger, id: string, now: Instant, reason: string): Encumbrance {
+    const record = reservedById(ledger, id);
+    if (record.outcome !== 'reserved') {
+        conflict('fund_already_closed', '资金承诺已经结清或释放');
+    }
+    post(ledger, record, 'release', record.committed, now, reason);
+    record.committed = 0;
+    record.closedAt = now;
+    record.outcome = 'released';
     return record;
 }
 

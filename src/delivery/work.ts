@@ -16,6 +16,10 @@ export interface Attempt {
     decision?: 'accepted' | 'returned';
     decidedAt?: Instant;
     decisionNote?: string;
+    /** 实际报送该凭证的机构；交接后退回材料的补交由接手机构登记 */
+    providerId?: string;
+    /** 该凭证报送时所处的交接单 */
+    handoverId?: string;
 }
 
 export interface Stage extends ScopeLine {
@@ -32,6 +36,10 @@ export interface Invoice {
     decidedAt?: Instant;
     decisionNote?: string;
     receipt?: string;
+    /** 请款归属机构：原机构或接手机构；老记录缺省视为原预约机构 */
+    providerId?: string;
+    /** 该请款对应的交接单 */
+    handoverId?: string;
 }
 
 export interface Work {
@@ -82,12 +90,18 @@ function byStage(work: Work, name: StageName): Stage {
     return work.stages.find(stage => stage.stage === name) ?? missing('stage_missing', '没有该交付阶段');
 }
 
+export interface ReportAttribution {
+    providerId: string;
+    handoverId?: string;
+}
+
 export function reportStage(
     work: Work,
     name: StageName,
     evidence: string,
     note: string,
     now: Instant,
+    attribution?: ReportAttribution,
 ): Stage {
     if (work.status !== 'open' || now < work.start) {
         conflict('work_not_reportable', '履约单已结束或尚未开始服务');
@@ -104,7 +118,12 @@ export function reportStage(
     if (work.stages.some(item => item.attempts.some(attempt => attempt.evidence === evidence))) {
         conflict('evidence_used', '该凭证已在本服务单中登记');
     }
-    stage.attempts.push({ evidence, note, recordedAt: now });
+    stage.attempts.push({
+        evidence,
+        note,
+        recordedAt: now,
+        ...(attribution ? { providerId: attribution.providerId, ...(attribution.handoverId ? { handoverId: attribution.handoverId } : {}) } : {}),
+    });
     return stage;
 }
 
@@ -162,28 +181,104 @@ export function invoiceable(work: Work) {
     };
 }
 
-export function fileInvoice(work: Work, id: string, amount: number, evidence: string[], now: Instant): Invoice {
-    const limits = invoiceable(work);
-    if (work.status === 'settled' || (work.status === 'open' && !limits.delivered)) {
+export interface ProviderBillable {
+    stage: StageName;
+    evidence: string;
+    price: number;
+    providerId: string;
+    handoverId?: string;
+}
+
+/**
+ * 按凭证实际报送归属归集某机构可请款的已验收事项。
+ * 交接后同一阶段可能先有原机构被退回的材料、再有接手机构补交并被接受的材料，
+ * 只有最新一次被接受的凭证归属机构可以就该事项请款，避免同一事项重复请款。
+ */
+export function billableForProvider(
+    work: Work,
+    providerId: string,
+    fallbackProviderId?: string,
+    stagePrices?: Partial<Record<StageName, number>>,
+): ProviderBillable[] {
+    return acceptedStages(work).flatMap(({ stage, attempt }) => {
+        const owner = attempt.providerId ?? fallbackProviderId;
+        if (owner !== providerId) {
+            return [];
+        }
+        return [{
+            stage: stage.stage,
+            evidence: attempt.evidence,
+            price: stagePrices?.[stage.stage] ?? stage.amount,
+            providerId,
+            ...(attempt.handoverId ? { handoverId: attempt.handoverId } : {}),
+        }];
+    });
+}
+
+export interface FileInvoiceOptions {
+    providerId?: string;
+    fallbackProviderId?: string;
+    handoverId?: string;
+    /** 交接报价中各阶段约定的价格，缺省沿用原报价阶段金额 */
+    stagePrices?: Partial<Record<StageName, number>>;
+    /** 分段交接模式下允许履约未全部完成时，由某一机构就其已验收部分请款 */
+    allowPartial?: boolean;
+}
+
+export function fileInvoice(work: Work, id: string, amount: number, evidence: string[], now: Instant, options: FileInvoiceOptions = {}): Invoice {
+    const legacy = options.providerId === undefined;
+    const mine = legacy ? acceptedStages(work).map(({ stage, attempt }) => ({
+        stage: stage.stage, evidence: attempt.evidence, price: stage.amount, providerId: options.fallbackProviderId ?? '',
+    })) : billableForProvider(work, options.providerId!, options.fallbackProviderId, options.stagePrices);
+    const limits = {
+        maximum: mine.reduce((sum, item) => sum + item.price, 0),
+        evidence: mine.map(item => item.evidence),
+        delivered: acceptedStages(work).length === work.stages.length,
+    };
+    if (work.status === 'settled'
+        || (work.status === 'open' && !options.allowPartial && !limits.delivered)) {
         conflict('work_not_invoiceable', '只有整单验收或提前结束的履约可以请款');
     }
-    if (work.invoices.some(invoice => invoice.id === id || invoice.status !== 'declined')) {
+    if (work.invoices.some(invoice => invoice.id === id)) {
         conflict('active_invoice_exists', '请款编号已使用或本单已经有待审核款项');
     }
+    if (work.invoices.some(invoice => invoice.status !== 'declined'
+        && (legacy || invoice.providerId === options.providerId))) {
+        conflict('active_invoice_exists', '该机构已有待审核或已通过的请款，更正金额请使用新请款编号');
+    }
     if (amount <= 0 || amount > limits.maximum) {
-        cap('invoice_amount', '请款金额须为正数且不超过已验收部分的报价');
+        cap('invoice_amount', '请款金额须为正数且不超过本机构已验收事项的报价');
     }
     if (new Set(evidence).size !== evidence.length
         || [...evidence].sort().join('/') !== [...limits.evidence].sort().join('/')) {
-        cap('invoice_evidence', '申请凭证须与全部已验收事项一致');
+        cap('invoice_evidence', '申请凭证须与本机构全部已验收事项一致');
     }
-    const invoice: Invoice = { id, amount, evidence, filedAt: now, status: 'filed' };
+    const alreadyBilled = new Set(work.invoices
+        .filter(invoice => invoice.status === 'approved')
+        .flatMap(invoice => invoice.evidence));
+    if (evidence.some(item => alreadyBilled.has(item))) {
+        conflict('evidence_already_billed', '该验收事项已经核销请款，不能重复请款');
+    }
+    const invoice: Invoice = {
+        id, amount, evidence, filedAt: now, status: 'filed',
+        ...(options.providerId ? { providerId: options.providerId } : {}),
+        ...(options.handoverId ? { handoverId: options.handoverId } : {}),
+    };
     work.invoices.push(invoice);
     return invoice;
 }
 
 export function invoiceKey(work: Work, id: string): string {
     return keyFor(work.referralId, id);
+}
+
+export function settleWork(work: Work, now: Instant): Work {
+    if (work.status === 'settled') {
+        return work;
+    }
+    work.status = 'settled';
+    work.closedAt ??= now;
+    return work;
 }
 
 export function decideInvoice(
@@ -206,7 +301,6 @@ export function decideInvoice(
     invoice.decisionNote = note;
     if (decision === 'approved') {
         invoice.receipt = receipt;
-        work.status = 'settled';
         work.closedAt ??= now;
     }
     return invoice;

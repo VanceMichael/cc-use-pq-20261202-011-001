@@ -8,6 +8,11 @@
 - 企业或办事员通过 `/referrals` 提交请求。企业可以查看候选，机构也能查询自己能够承接的线索。机构以带有效期的报价占位，企业确认时冻结时段、报价与资质依据，按服务开始时间查找受益地区的年度资金，释放同单其他邀约。
 - 机构在约定时段登记出席，依次报告启动、评估、交接事项。企业接受或退回各次材料；已退回材料可换新编号补齐。已出席服务提前终止时先处理待验收材料。未出席或无已验收事项的终止会释放整笔额度。
 - 事项全部验收或提前终止后，机构可按已经接受的证据申请费用。财务审核落款时根据实付额核销并释放余额，付款回单全局唯一。用 `/payments/{receipt}` 复核付款详情，`/funds/{id}/reconcile` 回读计划对账。
-- `/operations/pending` 提供待确认、缺席、待验收、逾期和待审核事项。`/operations/outlook` 提供所查业务窗口中待转介的资质、时段、容量与资金障碍。`/operations/expire` 可落盘处理过期待确认邀约与结束服务窗口。`/operations/audit` 支持按事务序号翻页。
+- `/operations/pending` 提供待确认、缺席、待验收、逾期和待审核事项。`/operations/outlook` 提供所查业务窗口中待转介的资质、时段、容量与资金障碍。`/operations/expire` 可落盘处理过期待确认邀约与结束服务窗口，并同时落盘到达生效时间的资质撤销。`/operations/audit` 支持按事务序号翻页。
+- 资质被主管部门撤销时，办事员通过 `POST /providers/{id}/revocations`（别名 `/revoke`、`/revocation`）登记带 `effectiveAt` 的撤销决定与理由；`POST /operations/revocations/process`（或 `/operations/expire`）落盘生效：未接受邀约释放名额，已确认预约按撤销生效时间分界——时段 `[start,end)` 满足 `end <= effectiveAt` 的完全落在撤销前，照常由原机构办理；`start < effectiveAt < end` 为跨过、`start >= effectiveAt` 为之后开始，二者必须经过分段交接。`GET /providers/{id}/revocations` 与 `GET /operations/revocations` 可回查撤销决定。
+- 交接以 `POST /referrals/{id}/handovers`（别名 `/handover`、`/transfers`）发起，body 含 `id`、`toProviderId`、`revocationId`、交接 `scope`（阶段、金额、时限）；尚未到场（未登记出席）的预约必须同时给接手机构的 `slotId` 与报价范围，发起时即保留新时段；已到场的服务按 `continue` 交接剩余阶段。企业通过 `POST /referrals/{id}/handovers/{hid}/confirm`（别名 `/accept` 及 `/handover/`、`/transfers/` 路径）确认，或用 `.../decline` 拒绝；办事员可用 `.../cancel` 撤销待确认交接。确认改期交接时新占位转为正式、旧正式占位释放并注明原因，但原邀约与原机构归属记录原样保留。
+- 交接后的交付权限按责任切分：只有已确认交接的接手机构能报送移交阶段的凭证；原机构在撤销生效后不能再报送新交付，被退回阶段的补交材料由接手方以新凭证编号登记，每次报送都记录实际机构与交接单，旧材料与退回结论全程可追溯。阶段验收仍由企业完成；请款按凭证的实际报送归属归集，原机构只能就自己被接受的事项请款，接手报价不得超过原报价扣除原机构已验收金额后的余额，同一验收事项不得重复请款。
+- 资金仍挂在原转介单的同一额度承诺上：原机构与接手机构的请款分别审核落账，非最后一笔按 `spendPortion` 部分核销并保留剩余承诺，最后一笔结清并释放余额；企业拒绝交接或预约终止时，已接受部分仍按原归属请款结算。`GET /referrals/{id}` 返回 `revocation`、`handovers`、当前 `handover` 与 `balance`（原报价、已核销、双方已验收金额、接手余额）；`GET /referrals/{id}/handovers[/{hid}]`（含 `/handover`、`/transfers` 别名）返回交接前后机构、新旧时段与占位状态、逐阶段凭证责任和费用余额；`GET /operations/handovers` 供办事员与财务总览；`/operations/pending` 增加 `handoversWaiting` 与 `handoverRequired`。
+- 付款回单查询 `/payments/{receipt}` 对交接分段核销返回该笔回单的实际归属机构、交接单、对应时段与里程碑；撤销与接手确认在同一时钟时刻到达时由办理日志串行提交，先到的事务落账后后到的事务基于最新状态办理，边界与幂等编号保证结果一致。已经结清的老记录仍按原方式查询。
 ## 数据持久化
 每次成功办理在本地持久化一份带上次提交摘要的事务快照。目录文件需要支持原子硬链接和持久化校验。进程异常退出后的临时文件不作为已提交业务；重复办理按已持久化的请求编号回读。保留所有提交文件用于校验与审计，建议只用于小规模办事台。读取有损坏的历史会明确报错。
